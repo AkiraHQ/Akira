@@ -8,6 +8,90 @@ import { getInsightContext } from "../../insights";
 import { contextRelevanceSelector } from "../context-relevance-selector";
 import { getWorkspaceProvider } from "../../../contracts/workspace-provider";
 import { promptBuilder } from "./prompt-builder";
+import { getHistoricalRecallProvider } from "../../../contracts/historical-recall";
+import {
+  detectHistoricalQuestion,
+  detectHistoricalSearch,
+  HISTORICAL_RESULT_LIMIT,
+} from "../historical-search-intent";
+import type { SelectedContext } from "../context-relevance-selector";
+
+/** Options every request accepts beyond the provider's own. */
+type EngineOptions = {
+  /**
+   * The conversation this request belongs to, so a historical search does not
+   * quote the conversation back to itself -- the question being asked is in it.
+   */
+  conversationId?: string;
+};
+
+/**
+ * Does GENESIS already put the answer in front of the model? The v0 rule --
+ * a rule, not a score, because nothing upstream produces an answer-level
+ * confidence to threshold:
+ *
+ *   GENESIS is sufficient for a historical question when EVERY subject term of
+ *   the question appears, at the start of a word, in the GENESIS context the
+ *   model will receive: the serialized context package (recalled memories,
+ *   goals, identity), the understandings block, and the resolved context.
+ *
+ * Every term, not any: knowing "FieldSense" is not knowing which sensor
+ * FieldSense used. Word-prefix, so "sensor" is covered by "sensors" and
+ * "dream" by "dreams". Read from the text the model gets, so "sufficient"
+ * means the answer is in the request, not merely somewhere in memory.
+ */
+function genesisCovers(terms: string[], prompt: string, selection: SelectedContext): boolean {
+  const genesisText = [
+    selection.contextPackage ? promptBuilder.serializeContextPackage(selection.contextPackage) : "",
+    getUnderstandingContext(prompt, selection.filterUnderstandings) ?? "",
+    selection.resolvedContext
+      ? promptBuilder.serializeResolvedContext(selection.resolvedContext)
+      : "",
+  ]
+    .join("\n")
+    .toLowerCase();
+  // Terms are letters and digits only (see subjectTerms), so they need no escaping.
+  return terms.every((t) => new RegExp(`(?:^|[^\\p{L}\\p{N}])${t}`, "u").test(genesisText));
+}
+
+/**
+ * Historical Recall stage. Two ways in, one search:
+ *
+ *   explicit  -- the user asked to search past conversations. Always searches.
+ *   automatic -- the question asks about the user's own past
+ *                (`detectHistoricalQuestion`) and GENESIS does not already
+ *                cover it (`genesisCovers`). An ordinary question never
+ *                reaches the archive merely because GENESIS lacks an answer.
+ *
+ * Nothing retrieved is recorded anywhere; it is quoted into this one request.
+ */
+async function recallHistory(
+  prompt: string,
+  conversationId: string | undefined,
+  selection: SelectedContext,
+): Promise<SelectedContext["historicalRecall"]> {
+  const explicit = detectHistoricalSearch(prompt);
+  const automatic = explicit ? null : detectHistoricalQuestion(prompt);
+  const intent =
+    explicit ??
+    (automatic && !genesisCovers(automatic.terms, prompt, selection) ? automatic : null);
+  if (!intent) return undefined;
+  const provider = getHistoricalRecallProvider();
+  if (!provider || intent.terms.length === 0) return { terms: intent.terms, evidence: [] };
+  try {
+    const evidence = await provider.search({
+      terms: intent.terms,
+      limit: HISTORICAL_RESULT_LIMIT,
+      excludeConversationId: conversationId,
+    });
+    return { terms: intent.terms, evidence: evidence.slice(0, HISTORICAL_RESULT_LIMIT) };
+  } catch (err) {
+    console.warn("Historical Recall search failed:", err);
+    // An automatic search the user never asked for has nothing to report: the
+    // question is answered as it would have been without one.
+    return explicit ? { terms: intent.terms, evidence: [], failed: true } : undefined;
+  }
+}
 
 export const aiContextEngine = {
   /**
@@ -16,7 +100,7 @@ export const aiContextEngine = {
   async executeRequest(
     prompt: string,
     contextPackage?: ContextPackage,
-    options?: Omit<AIRequest, "prompt" | "contextPackage">,
+    options?: Omit<AIRequest, "prompt" | "contextPackage"> & EngineOptions,
   ): Promise<StandardAIResponse> {
     const provider = providerRegistry.getActiveProvider();
     if (!provider) {
@@ -35,7 +119,10 @@ export const aiContextEngine = {
       intentResolution,
     );
 
-    // 3. Prompt Builder Stage
+    // 3. Historical Recall Stage (explicit requests only)
+    selection.historicalRecall = await recallHistory(prompt, options?.conversationId, selection);
+
+    // 4. Prompt Builder Stage
     const structuredSystemInstruction = promptBuilder.buildSystemInstruction(
       prompt,
       selection,
@@ -43,8 +130,9 @@ export const aiContextEngine = {
       options?.systemInstruction,
     );
 
+    const { conversationId: _conversationId, ...providerOptions } = options ?? {};
     const request: AIRequest = {
-      ...options,
+      ...providerOptions,
       prompt,
       systemInstruction: structuredSystemInstruction,
       contextPackage: selection.contextPackage,
@@ -60,7 +148,9 @@ export const aiContextEngine = {
     prompt: string,
     onChunk: (chunk: string) => void,
     contextPackage?: ContextPackage,
-    options?: Omit<AIRequest, "prompt" | "contextPackage"> & { signal?: AbortSignal },
+    options?: Omit<AIRequest, "prompt" | "contextPackage"> & {
+      signal?: AbortSignal;
+    } & EngineOptions,
   ): Promise<StandardAIResponse> {
     const provider = providerRegistry.getActiveProvider();
     if (!provider) {
@@ -79,7 +169,10 @@ export const aiContextEngine = {
       intentResolution,
     );
 
-    // 3. Prompt Builder Stage
+    // 3. Historical Recall Stage (explicit requests only)
+    selection.historicalRecall = await recallHistory(prompt, options?.conversationId, selection);
+
+    // 4. Prompt Builder Stage
     const structuredSystemInstruction = promptBuilder.buildSystemInstruction(
       prompt,
       selection,
@@ -87,8 +180,9 @@ export const aiContextEngine = {
       options?.systemInstruction,
     );
 
+    const { conversationId: _conversationId, ...providerOptions } = options ?? {};
     const request: AIRequest = {
-      ...options,
+      ...providerOptions,
       prompt,
       systemInstruction: structuredSystemInstruction,
       contextPackage: selection.contextPackage,
@@ -102,213 +196,5 @@ export const aiContextEngine = {
       onChunk(response.content);
       return response;
     }
-  },
-
-  /**
-   * Serializes a Context Package, preserving provenance reasons for explainability.
-   */
-  serializeContextPackage(pkg: ContextPackage): string {
-    let block = `Session ID: ${pkg.contextSessionId}\n`;
-
-    if (pkg.activeCandidates.length > 0) {
-      block += `\nRelevant Long-Term Memories:\n`;
-      for (const item of pkg.activeCandidates) {
-        const candidate = item.data;
-        const memory = memoryService.getMemories().find((m) => m.id === candidate.memoryId);
-        if (memory) {
-          block += `- ${memory.description} (Reason: ${item.inclusionReason} | ID: ${memory.id})\n`;
-        }
-      }
-    }
-
-    if (pkg.currentGoals.length > 0) {
-      block +=
-        `\nGoals:\n` +
-        pkg.currentGoals.map((g) => `- ${g.data} (Reason: ${g.inclusionReason})`).join("\n") +
-        "\n";
-    }
-
-    if (pkg.userPreferences.length > 0) {
-      block +=
-        `\nUser Preferences:\n` +
-        pkg.userPreferences.map((p) => `- ${p.data} (Reason: ${p.inclusionReason})`).join("\n") +
-        "\n";
-    }
-
-    if (pkg.importantConstraints.length > 0) {
-      block +=
-        `\nConstraints:\n` +
-        pkg.importantConstraints
-          .map((c) => `- ${c.data} (Reason: ${c.inclusionReason})`)
-          .join("\n") +
-        "\n";
-    }
-
-    if (pkg.identityObservations.length > 0) {
-      block +=
-        `\nEmergent Identity Traits:\n` +
-        pkg.identityObservations
-          .map((o) => `- ${o.data.name}: ${o.data.value} (Confidence: ${o.data.confidence})`)
-          .join("\n") +
-        "\n";
-    }
-
-    if (pkg.activeStories.length > 0) {
-      block +=
-        `\nActive Narrative Arcs:\n` +
-        pkg.activeStories.map((s) => `- ${s.data.title} (Status: ${s.data.status})`).join("\n") +
-        "\n";
-    }
-
-    if (pkg.recentActivitySummary.length > 0) {
-      block += `\nRecent Activity History:\n`;
-      for (const summary of pkg.recentActivitySummary) {
-        let resolvedSummary = summary;
-        const idMatch = summary.match(/Recall active memory node \(([^)]+)\)/);
-        if (idMatch && idMatch[1]) {
-          const memoryId = idMatch[1];
-          const memory = memoryService.getMemories().find((m) => m.id === memoryId);
-          if (memory) {
-            resolvedSummary = summary.replace(
-              `Recall active memory node (${memoryId})`,
-              `Recall active memory node [${memory.description}]`,
-            );
-          }
-        }
-        block += `- ${resolvedSummary}\n`;
-      }
-    }
-
-    return block.trim();
-  },
-
-  /**
-   * Serializes a Resolved Context, preserving confidence, provenance, and subsystem ownership.
-   */
-  serializeResolvedContext(resolved: ResolvedContext): string {
-    let block = `Overall Confidence: ${resolved.overallConfidence}\n\n`;
-
-    const presence = resolved.provenance.presenceContext;
-    if (presence) {
-      const confStr =
-        presence.confidence >= 0.8 ? "High" : presence.confidence >= 0.5 ? "Medium" : "Low";
-      block += `Presence (Origin: Presence Engine)\n`;
-      block += `• Session Type: ${presence.sessionType}\n`;
-      block += `• Return State: ${presence.returnState}\n`;
-      block += `• Current Time Period: ${presence.timePeriod}\n`;
-      block += `• Confidence: ${confStr} (${presence.confidence})\n\n`;
-    }
-
-    const state = resolved.provenance.companionState;
-    if (state) {
-      const confStr =
-        state.contextConfidence >= 0.8 ? "High" : state.contextConfidence >= 0.5 ? "Medium" : "Low";
-      block += `State (Origin: Companion State Engine)\n`;
-      block += `• Active Focus: ${state.currentFocus}\n`;
-      if (state.activeProject) {
-        block += `• Active Project: ${state.activeProject.name}\n`;
-      }
-      if (state.activeGoal) {
-        block += `• Active Goal: ${state.activeGoal}\n`;
-      }
-      if (state.currentDiscussion) {
-        block += `• Current Discussion: ${state.currentDiscussion}\n`;
-      }
-      if (state.pendingQuestions && state.pendingQuestions.length > 0) {
-        block +=
-          `• Pending Questions:\n` +
-          state.pendingQuestions.map((q) => `  - ${q}`).join("\n") +
-          "\n";
-      }
-      block += `• Confidence: ${confStr} (${state.contextConfidence})\n\n`;
-    }
-
-    if (resolved.activeGoals && resolved.activeGoals.length > 0) {
-      block += `Goals (Origin: Goal Engine)\n`;
-      block +=
-        resolved.activeGoals
-          .map((g) => {
-            const confStr = g.confidence >= 0.8 ? "High" : g.confidence >= 0.5 ? "Medium" : "Low";
-            return `• Goal: ${g.title}\n  - Description: ${g.description}\n  - Status: ${g.status}\n  - Progress: ${g.progressPercentage}%\n  - Confidence: ${confStr} (${g.confidence})`;
-          })
-          .join("\n") + "\n\n";
-    }
-
-    if (resolved.knowledgeRelevance && resolved.knowledgeRelevance.length > 0) {
-      block += `Knowledge (Origin: Knowledge Engine)\n`;
-      block +=
-        resolved.knowledgeRelevance
-          .map((k) => {
-            const confStr = k.confidence >= 0.8 ? "High" : k.confidence >= 0.5 ? "Medium" : "Low";
-            return `• Knowledge: ${k.name} (${k.type})\n  - Detail: ${k.description}\n  - Status: ${k.status}\n  - Confidence: ${confStr} (${k.confidence})`;
-          })
-          .join("\n") + "\n\n";
-    }
-
-    if (resolved.importantRelationships && resolved.importantRelationships.length > 0) {
-      block += `Relationships (Origin: Relationship Engine)\n`;
-      block +=
-        resolved.importantRelationships
-          .map((r) => {
-            const confStr = r.confidence >= 0.8 ? "High" : r.confidence >= 0.5 ? "Medium" : "Low";
-            return `• Contact: ${r.name} (${r.role})\n  - Status: ${r.status}\n  - Significance: ${r.significance}/10\n  - Confidence: ${confStr} (${r.confidence})`;
-          })
-          .join("\n") + "\n\n";
-    }
-
-    if (resolved.relevantHabits && resolved.relevantHabits.length > 0) {
-      block += `Habits (Origin: Habit Engine)\n`;
-      block +=
-        resolved.relevantHabits
-          .map((h) => {
-            const confStr = h.confidence >= 0.8 ? "High" : h.confidence >= 0.5 ? "Medium" : "Low";
-            const stabilityStr =
-              h.stability >= 0.8 ? "Stable" : h.stability >= 0.5 ? "Developing" : "Volatile";
-            return `• Routine: ${h.name}\n  - Status: ${h.status}\n  - Stability: ${stabilityStr} (${h.stability})\n  - Confidence: ${confStr} (${h.confidence})`;
-          })
-          .join("\n") + "\n\n";
-    }
-
-    if (resolved.reflectionRelevance && resolved.reflectionRelevance.length > 0) {
-      block += `Reflection (Origin: Reflection Engine)\n`;
-      block +=
-        resolved.reflectionRelevance
-          .map((r) => {
-            const confStr = r.confidence >= 0.8 ? "High" : r.confidence >= 0.5 ? "Medium" : "Low";
-            return `• Progress Summary: ${r.progressSummary}\n  - Growth Summary: ${r.growthSummary}\n  - Habits/Patterns: ${r.patternSummary}\n  - Confidence: ${confStr} (${r.confidence})`;
-          })
-          .join("\n") + "\n\n";
-    }
-
-    let hasSummary = false;
-    let summaryBlock = `Summary\n`;
-
-    if (resolved.relevantContext && resolved.relevantContext.length > 0) {
-      hasSummary = true;
-      summaryBlock +=
-        `• Context Summary:\n` + resolved.relevantContext.map((c) => `  - ${c}`).join("\n") + "\n";
-    }
-
-    if (resolved.supportingEvidence && resolved.supportingEvidence.length > 0) {
-      hasSummary = true;
-      summaryBlock +=
-        `• Supporting Evidence:\n` +
-        resolved.supportingEvidence.map((e) => `  - ${e}`).join("\n") +
-        "\n";
-    }
-
-    if (resolved.conflictsExposed && resolved.conflictsExposed.length > 0) {
-      hasSummary = true;
-      summaryBlock +=
-        `• Conflicts Exposed:\n` +
-        resolved.conflictsExposed.map((c) => `  - ${c}`).join("\n") +
-        "\n";
-    }
-
-    if (hasSummary) {
-      block += summaryBlock;
-    }
-
-    return block.trim();
   },
 };

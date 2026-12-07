@@ -65,6 +65,8 @@ export const storyBuilder = {
           const newStory = storyService.createStory({
             title: result.newStoryData.title,
             summary: result.newStoryData.summary,
+            kind: result.newStoryData.kind,
+            relatedProjectId: result.newStoryData.relatedProjectId ?? null,
             status: "Active",
             ruleProvenance: rule.name,
           });
@@ -83,7 +85,7 @@ export const storyBuilder = {
     for (const rule of storyRules) {
       const result = rule.evaluateRelationship(relationship, stories);
       if (result.shouldCluster && result.storyId) {
-        storyService.addRelationshipToStory(result.storyId, relationship.id);
+        storyService.touchStory(result.storyId);
         break; // Associate under the first matching rule
       }
     }

@@ -1,6 +1,4 @@
 import { ReflectionReport, ReflectionEvidence } from "./types";
-import { GoalContext } from "../../context/goals/types";
-import { KnowledgeContext } from "../../context/knowledge/types";
 import { HabitContext } from "../../context/habits/types";
 import { RelationshipContext } from "../../context/relationships/types";
 
@@ -11,8 +9,6 @@ const uid = () => Math.random().toString(36).slice(2) + Date.now().toString(36);
  * Preserves Reflection Neutrality: descriptive, objective, non-judgmental statements only.
  */
 export function synthesizeReflectionReport(
-  goals: GoalContext | null,
-  knowledge: KnowledgeContext | null,
   habits: HabitContext | null,
   relationships: RelationshipContext | null,
 ): ReflectionReport {
@@ -20,59 +16,12 @@ export function synthesizeReflectionReport(
   const evidence: ReflectionEvidence[] = [];
 
   // 1. Progress analysis (Goal Engine)
-  let progressSummary = "No active goal data recorded during this session.";
+  const progressSummary = "No active goal data recorded during this session.";
   const achievements: string[] = [];
   const challenges: string[] = [];
 
-  if (goals && goals.activeGoals.length > 0) {
-    const total = goals.activeGoals.length;
-    const completed = goals.activeGoals.filter((g) => g.status === "Completed").length;
-    progressSummary = `Observed ${total} active goal(s) with ${completed} completed milestone(s).`;
-
-    goals.activeGoals.forEach((g) => {
-      evidence.push({
-        id: uid(),
-        timestamp: g.updatedAt,
-        description: `Goal "${g.title}" status is "${g.status}".`,
-        source: "goals",
-        verified: g.confidence === 1.0,
-      });
-
-      if (g.status === "Completed") {
-        achievements.push(`Goal Completed: ${g.title}`);
-      } else if (g.status === "Paused" || g.progressPercentage < 20) {
-        challenges.push(`Stagnated Goal: ${g.title}`);
-      }
-    });
-  }
-
   // 2. Growth analysis (Knowledge Engine)
-  let growthSummary = "No skill acquisition progress recorded during this session.";
-  if (knowledge && knowledge.knownDomains.length > 0) {
-    const allNodes = [...knowledge.knownDomains, ...knowledge.skills, ...knowledge.concepts];
-    const mastered = allNodes.filter(
-      (n) => n.type === "Concept" && n.status === "Reinforced",
-    ).length;
-    growthSummary = `Domain understanding evaluated across ${knowledge.knownDomains.length} technical field(s). Mastered concepts: ${mastered}.`;
-
-    allNodes.forEach((n) => {
-      if (n.status === "Reinforced") {
-        achievements.push(`Concept Mastered: ${n.name}`);
-      }
-      evidence.push({
-        id: uid(),
-        timestamp: n.lastSeenAt,
-        description: `Concept "${n.name}" mastery is at status "${n.status}".`,
-        source: "knowledge",
-        verified: n.confidence === 1.0,
-      });
-    });
-
-    knowledge.areasRequiringClarification.forEach((gap) => {
-      challenges.push(`Knowledge Gap: Missing prerequisite concepts for goal execution.`);
-    });
-  }
-
+  const growthSummary = "No skill acquisition progress recorded during this session.";
   // 3. Pattern analysis (Habit Engine)
   let patternSummary = "No behavioral routine patterns identified during this session.";
   if (habits && habits.observedHabits.length > 0) {
@@ -97,18 +46,32 @@ export function synthesizeReflectionReport(
     });
   }
 
-  // Calculate composite confidence rating
-  let confidence = 0.8;
-  const confidenceRatings: number[] = [];
-  if (goals) confidenceRatings.push(goals.confidence);
-  if (knowledge) confidenceRatings.push(knowledge.confidence);
-  if (habits) confidenceRatings.push(habits.confidence);
-  if (relationships) confidenceRatings.push(relationships.confidence);
+  // Calculate composite confidence rating.
+  //
+  // The second place these four context confidences get averaged -- the other
+  // is `resolveUnifiedContext` -- and it had the same flaw plus a different
+  // invented number. An engine with nothing in it reports `confidence: 1` and
+  // was counted, and when none of the four existed the result defaulted to
+  // `0.8`, a figure with no derivation at all. This report's confidence then
+  // flows into `ReflectionContext.confidence` and back into the resolver's
+  // average, so a manufactured number did not stay local.
+  //
+  // Contributors are now the engines with a `basis`, and the fallback is
+  // stated rather than picked: with nothing to average, the report is as
+  // uncertain as this scale can say. Fixing it in one place would have left
+  // this path producing the old answer.
+  const contributing = [habits, relationships].filter(
+    (ctx): ctx is NonNullable<typeof ctx> => Boolean(ctx) && ctx!.basis > 0,
+  );
 
-  if (confidenceRatings.length > 0) {
-    const sum = confidenceRatings.reduce((a, b) => a + b, 0);
-    confidence = Number((sum / confidenceRatings.length).toFixed(2));
-  }
+  const confidence =
+    contributing.length > 0
+      ? Number(
+          (
+            contributing.reduce((sum, ctx) => sum + ctx.confidence, 0) / contributing.length
+          ).toFixed(2),
+        )
+      : 0;
 
   return {
     id: uid(),

@@ -17,12 +17,50 @@ import { eventService } from "../../events/event-service";
 
 const uid = () => Math.random().toString(36).slice(2) + Date.now().toString(36);
 
+/**
+ * LIVE, on explicit @mentions only.
+ *
+ * This said "ORPHANED ... the people list is always empty", which was true of
+ * the useful half: the scan below fed `recordObservation` from two patterns,
+ * and the second one -- any capitalised word after "with"/"to"/"told"/"asked"/
+ * "met" -- was 21% precise. Marketing, London, Slack, Python, Friday and Claude
+ * all became contacts. The engine had a producer; what it did not have was a
+ * trustworthy one.
+ *
+ * The producer is now an @mention and nothing else, which the user writes on
+ * purpose. `correctRelationship` still has no production caller, so
+ * `sharedProjectIds` and the other corrected fields stay empty -- which matters
+ * downstream: `resolveUnifiedContext` narrows relationships to the active
+ * project by that field, and falls back to all of them when none carries a
+ * link, precisely because the link data does not exist yet.
+ *
+ * Note for anyone tracing a bug filed against "relationships": this is the
+ * contact engine, about people. `src/genesis/memory/relationships/` is a
+ * different subsystem about links between memories, and that one is live --
+ * it feeds importance, stories and retention. Similar names, opposite liveness.
+ *
+ * REMAINING BOUNDARY: a producer for `sharedProjectIds`. Associating a person
+ * with a project automatically would mean deciding that someone mentioned while
+ * a project was open belongs to it, which is the proximity inference the
+ * project/aspiration rule was removed for. It needs a deliberate act by the
+ * user, not a heuristic.
+ */
+/**
+ * An explicit @mention of a person, and nothing else.
+ *
+ * Declared once at module scope rather than rebuilt per message: a `g` regex
+ * carries `lastIndex` between calls, so a shared instance has to be reset
+ * before each scan, which is what the loop below does.
+ */
+const MENTION_PATTERN = /@([A-Z][a-zA-Z0-9_]+)/g;
+
 class RelationshipService {
   private relationships: PersonRelationship[] = [];
   private evidenceLog: RelationshipEvidence[] = [];
   private currentContext: RelationshipContext | null = null;
   private storeUnsubscribe: (() => void) | null = null;
-  private lastProcessedChatTime = 0;
+  /** Messages already scanned, so a shared millisecond cannot hide one. */
+  private processedChatKeys = new Set<string>();
 
   /**
    * Initializes the Relationship Engine.
@@ -30,7 +68,12 @@ class RelationshipService {
   public initialize(): RelationshipContext {
     this.relationships = [];
     this.evidenceLog = [];
-    this.lastProcessedChatTime = Date.now(); // only process new chat messages during this session
+    // Cleared with the contacts it guards. Keeping a read-ledger across a
+    // reset marks every message as already seen, so the contacts emptied on
+    // the line above can never be rebuilt -- silently, because the engine
+    // looks initialized. `__root.tsx` calls `shutdown()`/`initialize()` on
+    // every remount, so this is reachable in the shipped app.
+    this.processedChatKeys.clear();
 
     this.rebuildContext();
 
@@ -41,6 +84,13 @@ class RelationshipService {
     this.storeUnsubscribe = getWorkspaceProvider().subscribe(() => {
       this.processNewChatMessages();
     });
+
+    // The chat log outlives the process; the contacts derived from it do not.
+    // Reading what is already in the store makes this engine's state a
+    // function of the log rather than of when it started listening -- at boot
+    // it happens to be subscribed before hydration emits, but nothing here
+    // enforces that ordering and a remount has no emit after it at all.
+    this.processNewChatMessages();
 
     return this.currentContext!;
   }
@@ -160,27 +210,55 @@ class RelationshipService {
     let hasChanges = false;
 
     chat.forEach((msg) => {
-      const msgTime = new Date(msg.createdAt).getTime();
-      if (msgTime > this.lastProcessedChatTime) {
-        this.lastProcessedChatTime = msgTime;
+      // Keyed on the message, not on the clock.
+      //
+      // This was `msgTime > this.lastProcessedChatTime`, which silently skipped
+      // every message sharing the last processed millisecond -- so a burst of
+      // messages, or any batch replayed together, was scanned once and the rest
+      // dropped. It faked a good result during this investigation: a corpus of
+      // ten sentences appeared to record only two people, until it turned out
+      // eight had never been read.
+      //
+      // The message's own id. Keying on `createdAt|text` instead was wrong in
+      // the same family as the bug it replaced: two messages with the same
+      // words in the same millisecond -- ordinary across a reset, or any replay
+      // of a conversation -- collided and the second was silently skipped.
+      const messageKey = msg.id;
+      if (!this.processedChatKeys.has(messageKey)) {
+        this.processedChatKeys.add(messageKey);
 
-        // Parse mentions of people
-        // Matches "@Name" or phrases like "talked to Bob", "with Alice"
-        const patterns = [
-          /@([A-Z][a-zA-Z0-9_]+)/g,
-          /\b(?:with|to|told|asked|met)\s+([A-Z][a-z]+)\b/g,
-        ];
-
-        patterns.forEach((regex) => {
-          let match;
-          while ((match = regex.exec(msg.text)) !== null) {
-            const name = match[1];
-            if (name) {
-              this.recordObservation(name);
-              hasChanges = true;
-            }
+        // Only an explicit @mention.
+        //
+        // There was a second pattern -- `\b(?:with|to|told|asked|met)\s+([A-Z][a-z]+)\b`
+        // -- which recorded any capitalised word after one of five common
+        // prepositions as a person the user knows. Measured over twenty
+        // ordinary work sentences, five of which named a real person:
+        //
+        //     @Name mention                100% precision, 0 non-people
+        //     preposition + Capitalised     21% precision, 15 non-people
+        //
+        // The fifteen were Marketing, Claude, London, Slack, Python, Done,
+        // Gmail, Option, Main, Vitest, Production, Learn, Finance, Friday and
+        // Spotify. Three of every four "contacts" were not people, and one of
+        // them was AKIRA -- "asked Claude to summarise the doc" recorded Claude
+        // as someone the user has a relationship with. They reach the model as
+        // `• Contact: Marketing (Unspecified)`.
+        //
+        // Writing "@Sarah" is the user naming a person on purpose. Following a
+        // preposition with a capital letter is grammar, and grammar is not
+        // evidence of anything. The recall lost with it is real -- "met Daniel"
+        // no longer records Daniel -- and that is the correct trade: a contact
+        // list that is three-quarters wrong is worse than a shorter one that is
+        // right, because the model cannot tell which quarter to believe.
+        let match;
+        MENTION_PATTERN.lastIndex = 0;
+        while ((match = MENTION_PATTERN.exec(msg.text)) !== null) {
+          const name = match[1];
+          if (name) {
+            this.recordObservation(name);
+            hasChanges = true;
           }
-        });
+        }
       }
     });
 

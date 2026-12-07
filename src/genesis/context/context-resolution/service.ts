@@ -2,15 +2,11 @@ import { ResolvedContext } from "./types";
 import { buildResolvedContext } from "./builder";
 import { contextResolutionEvents } from "./events";
 import type { PresenceContext } from "../../../akira-os/presence/types";
-import { globalEventBus } from "../../../instrumentation/event-bus";
+import { subscribeToPresence } from "../../../contracts/presence-channel";
 import type { AkiraEvent } from "../../../instrumentation/event-types";
 import { Events } from "../../../contracts/events";
 import { companionStateService } from "../state/service";
 import { stateEvents } from "../state/events";
-import { goalService } from "../goals/service";
-import { goalEvents } from "../goals/events";
-import { knowledgeService } from "../knowledge/service";
-import { knowledgeEvents } from "../knowledge/events";
 import { relationshipService } from "../relationships/service";
 import { relationshipEvents } from "../relationships/events";
 import { habitService } from "../habits/service";
@@ -27,12 +23,8 @@ class ContextResolutionService {
     // Caches the context from construction onwards so a presence update that
     // lands before initialize() is not lost. Distinct from the subscriber
     // registered in initialize(), which also triggers a rebuild.
-    globalEventBus.subscribe({
-      id: "context-resolution-presence-cache",
-      onEvent: (event: AkiraEvent) => {
-        if (event.type !== Events.PRESENCE_UPDATED) return;
-        this.latestPresenceContext = (event.payload as { context: PresenceContext }).context;
-      },
+    subscribeToPresence("context-resolution-presence-cache", (context) => {
+      this.latestPresenceContext = context;
     });
   }
 
@@ -49,19 +41,13 @@ class ContextResolutionService {
     this.rebuildResolvedContext();
 
     // Subscribe to all upstream events to re-run coordination rules dynamically
-    const presenceSubscriber = {
-      id: "context-resolution-presence",
-      onEvent: (event: AkiraEvent) => {
-        if (event.type !== Events.PRESENCE_UPDATED) return;
-        this.latestPresenceContext = (event.payload as { context: PresenceContext }).context;
+    this.unsubscribers.push(
+      subscribeToPresence("context-resolution-presence", (context) => {
+        this.latestPresenceContext = context;
         this.rebuildResolvedContext();
-      },
-    };
-    globalEventBus.subscribe(presenceSubscriber);
-    this.unsubscribers.push(() => globalEventBus.unsubscribe(presenceSubscriber));
+      }),
+    );
     this.unsubscribers.push(stateEvents.subscribe(() => this.rebuildResolvedContext()));
-    this.unsubscribers.push(goalEvents.subscribe(() => this.rebuildResolvedContext()));
-    this.unsubscribers.push(knowledgeEvents.subscribe(() => this.rebuildResolvedContext()));
     this.unsubscribers.push(relationshipEvents.subscribe(() => this.rebuildResolvedContext()));
     this.unsubscribers.push(habitEvents.subscribe(() => this.rebuildResolvedContext()));
     this.unsubscribers.push(reflectionEvents.subscribe(() => this.rebuildResolvedContext()));
@@ -82,8 +68,6 @@ class ContextResolutionService {
   public rebuildResolvedContext(): void {
     const presence = this.latestPresenceContext;
     const state = companionStateService.getState();
-    const goals = goalService.getContext();
-    const knowledge = knowledgeService.getContext();
     const relationships = relationshipService.getContext();
     const habits = habitService.getContext();
     const reflection = reflectionService.getContext();
@@ -91,8 +75,6 @@ class ContextResolutionService {
     this.currentResolvedContext = buildResolvedContext(
       presence,
       state,
-      goals,
-      knowledge,
       relationships,
       habits,
       reflection,

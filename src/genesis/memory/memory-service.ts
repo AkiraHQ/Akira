@@ -4,7 +4,8 @@ import { Memory } from "../validation/types";
 import { validator } from "../validation/validator";
 import { recallService } from "../recall/recall-service";
 import { getMemories } from "../../shared/genesis-provider";
-import { getRetentionPolicy, trimOldest } from "../retention/policy";
+import { applyRuntimeRetention } from "../retention/policy";
+import { runBatched } from "../batch";
 
 export type MemoryListener = (memory: Memory) => void;
 export type ClearListener = () => void;
@@ -59,10 +60,32 @@ export const memoryService = {
       const memory: Memory = {
         id: uid(),
         sourceEventId: candidate.sourceEventId,
+        eventType: candidate.eventType,
         candidateId: candidate.id,
         timestamp: candidate.timestamp || new Date().toISOString(),
         reason: candidate.reason,
-        explanation: result.explanation || candidate.explanation,
+        // The candidate's account of what happened, not the validator's account
+        // of why it was promoted.
+        //
+        // `result.explanation` is always truthy for a promotion, so it always
+        // won, and every Memory carried a fixed sentence of the form
+        // `Milestone candidate "Project Updated" promoted immediately.` That
+        // restates `reason` and `title` -- both already on the Memory -- and
+        // discards the only text describing the occurrence.
+        //
+        // It also made the Milestone Causality relationship rule unreachable.
+        // That rule asks whether an explanation mentions "completed"/"100%" and
+        // "initiated"/"created", and the surviving sentence interpolates the
+        // translator's fixed event title rather than anything the user wrote,
+        // so no input could ever satisfy it. The rule had never produced a
+        // relationship and could not.
+        //
+        // The validator's rationale is not preserved elsewhere because nothing
+        // reads it: the three consumers of this field -- the Milestone
+        // importance signal, the Brain Inspector's "Rationale" line, and the
+        // memory context sent to the model -- all want the description of the
+        // event, and all were being handed boilerplate.
+        explanation: candidate.explanation,
         title: candidate.title,
         description: candidate.description,
         relatedProjectId: candidate.relatedProjectId,
@@ -76,11 +99,14 @@ export const memoryService = {
       // collection can exceed its cap is the moment something was added, and a
       // background sweep would be state nothing else in GENESIS needs.
       //
-      // Eviction is by age. Importance would be the richer signal, but it is
-      // derived *from* memories, so consulting it here would make the root
-      // store depend on something downstream of itself. Recency is predictable
-      // and cannot invert that direction.
-      const evicted = trimOldest(memories, getRetentionPolicy().maxMemories);
+      // Eviction is by age *within a durability class*, not across the whole
+      // set. Importance would be the richer signal, but it is derived *from*
+      // memories, so consulting it here would make the root store depend on
+      // something downstream of itself. The event type is not: it arrives with
+      // the event, it is what the durable stream already classifies by, and
+      // using it here is what makes protected history reachable rather than
+      // merely stored.
+      const evicted = applyRuntimeRetention(memories);
       if (evicted.length > 0) {
         notifyEvicted(evicted.map((m) => m.id));
       }
@@ -130,11 +156,22 @@ export const memoryService = {
         }
       });
 
-      // Evaluate historical events chronologically (oldest to newest) to rebuild state
+      // Evaluate historical events chronologically (oldest to newest) to rebuild state.
+      //
+      // The whole replay is one cognitive transaction. Reconstruction enters the
+      // pipeline at `candidateService.evaluateEvent` rather than through
+      // `eventService.record`, so it would otherwise be the one path with no
+      // transaction around it -- and it is the path that pays the cascade for
+      // every historical event at once. Derived state is rebuilt once, at the
+      // end, from the fully replayed stores; every intermediate rebuild during
+      // a replay is discarded by definition, because the stream is still
+      // arriving.
       const events = [...storeMemories].reverse();
-      for (const event of events) {
-        candidateService.evaluateEvent(event);
-      }
+      runBatched(() => {
+        for (const event of events) {
+          candidateService.evaluateEvent(event);
+        }
+      });
     }
   },
 

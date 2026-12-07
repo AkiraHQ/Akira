@@ -28,16 +28,40 @@ export function evaluateInitiative(resolved: ResolvedContext | null): Initiative
     return defaultDecision;
   }
 
+  // 0. Nothing known about the *situation* means no grounds to interrupt.
+  //
+  // Situational certainty is presence plus companion state -- how well the
+  // moment the user is in is understood. It used to be an average across every
+  // engine, so a vaguely worded goal or an empty knowledge registry moved the
+  // decision about whether to speak. Those are answers to other questions.
+  //
+  // This is the case the old scalar could not express. `overallConfidence` fell
+  // back to 1.0 when no engine contributed, so an install with no user data
+  // read as maximum certainty and sailed through the threshold below -- the
+  // system was most willing to act proactively exactly when it knew least.
+  //
+  // Silence is the answer rather than a low score, because a low score is a
+  // different claim: it says the evidence is weak, and there is no evidence.
+  if (resolved.certainty.situational.score === null) {
+    return {
+      ...defaultDecision,
+      interventionNecessity:
+        "Nothing is known about the user's current situation, so there is no basis to interrupt.",
+    };
+  }
+
+  const confidence = resolved.certainty.situational.score;
+
   // 1. Evaluate Timing: If focus metrics indicate deep focus, block all proactive actions
-  if (resolved.currentFocus && resolved.overallConfidence > 0.85) {
+  if (resolved.currentFocus && confidence > 0.85) {
     return defaultDecision;
   }
 
   // 2. Assess Subsystem Confidence: If overall context confidence is below threshold, default to Silence
-  if (resolved.overallConfidence < CONSTANTS.MIN_CONFIDENCE_FOR_PROACTIVE_INITIATIVE) {
+  if (confidence < CONSTANTS.MIN_CONFIDENCE_FOR_PROACTIVE_INITIATIVE) {
     return {
       ...defaultDecision,
-      interventionNecessity: `Proactive action suppressed due to low context confidence (${resolved.overallConfidence}).`,
+      interventionNecessity: `Proactive action suppressed due to low context confidence (${confidence}).`,
     };
   }
 
@@ -65,60 +89,14 @@ export function evaluateInitiative(resolved: ResolvedContext | null): Initiative
     };
   }
 
-  // 4. Evaluate Goal Progress Blockers -> Helpful Reminder
-  const blockedGoals = resolved.activeGoals.filter(
-    (g) => g.blockers.length > 0 || g.status === "Paused",
-  );
-  if (blockedGoals.length > 0) {
-    blockedGoals.forEach((goal) => {
-      evidence.push({
-        id: uid(),
-        timestamp: goal.updatedAt,
-        description: `Goal "${goal.title}" is blocked or paused.`,
-        source: "context_resolution",
-        verified: goal.confidence === 1.0,
-      });
-    });
-
-    return {
-      origin: "InitiativeEngine",
-      decisionOutcome: "Reminder",
-      confidence: CONSTANTS.CONFIDENCE_REMINDER,
-      supportingEvidence: evidence,
-      userBenefit: "Highlighting stagnated milestones to check for blockers.",
-      timingSuitability: 0.8,
-      interventionNecessity: "Proactive reminder is justified by blocked milestone evidence.",
-      createdAt: now,
-    };
-  }
-
-  // 5. Evaluate Project return and goal links -> Gentle Suggestion
-  if (resolved.currentFocus && resolved.activeGoals.length > 0) {
-    const matchingGoal = resolved.activeGoals.find((g) =>
-      g.title.toLowerCase().includes(resolved.currentFocus!.toLowerCase()),
-    );
-
-    if (matchingGoal && matchingGoal.status === "Active") {
-      evidence.push({
-        id: uid(),
-        timestamp: matchingGoal.updatedAt,
-        description: `Active goal "${matchingGoal.title}" aligns with current focus "${resolved.currentFocus}".`,
-        source: "context_resolution",
-        verified: matchingGoal.confidence === 1.0,
-      });
-
-      return {
-        origin: "InitiativeEngine",
-        decisionOutcome: "Suggestion",
-        confidence: CONSTANTS.CONFIDENCE_SUGGESTION,
-        supportingEvidence: evidence,
-        userBenefit: "Quietly linking active work focus with target goals.",
-        timingSuitability: 0.75,
-        interventionNecessity: "Opportunity found to align focus with active goal milestones.",
-        createdAt: now,
-      };
-    }
-  }
+  // Steps 4 and 5 are gone with the Goal Engine.
+  //
+  // Both read `resolved.activeGoals`, which only the Goal Engine ever filled
+  // and which no producer ever wrote to -- a blocked-goal reminder and a
+  // focus-matches-goal suggestion that could not fire. The user's goals still
+  // reach the model through `extractGoals`, as active projects and stated
+  // aspirations; nothing in the prompt changed. What went is two branches that
+  // had no input.
 
   // Fallback to default Silence
   return defaultDecision;

@@ -134,7 +134,32 @@ describe("reality adapter — translation", () => {
     expect(note.relatedProjectId).toBe("p1");
     expect(note.description).toBe('Captured thought: "Idea"');
 
-    expect(recorded.events[5].description).toBe("Finished all 3 missions for today!");
+    expect(recorded.events[5].description).toBe("Finished all 3 tasks for today!");
+  });
+
+  it("translates an authoritative VAJRA operational mission completed event with real fields", () => {
+    bus.publish(
+      makeEvent(Events.MISSION_COMPLETED, {
+        missionId: "mission-test-42",
+        status: "completed",
+        verificationRecordId: "vr-test-42",
+        outcome: {
+          objective: "Deploy verification bridge",
+          stepsCount: 2,
+          completedAt: new Date().toISOString(),
+        },
+      }),
+    );
+
+    expect(recorded.events).toHaveLength(1);
+    const memory = recorded.events[0];
+    expect(memory.eventType).toBe("mission_completed");
+    expect(memory.title).toBe("Mission Completed: Deploy verification bridge");
+    expect(memory.description).toBe(
+      'Completed operational mission: "Deploy verification bridge". Status: completed.',
+    );
+    expect(memory.description).not.toContain("undefined");
+    expect(memory.description).not.toContain("Daily Tasks");
   });
 
   it("falls back to the untitled note wording when a note has no title", () => {
@@ -175,6 +200,11 @@ describe("reality adapter — translation", () => {
         Events.MISSION_COMPLETED,
         Events.NOTE_CREATED,
         Events.NOTE_EDITED,
+        // Deletion reaches GENESIS as a fact of its own. Without a translator
+        // these were dropped here and the understanding of a deleted project
+        // went on calling it current work.
+        Events.PROJECT_DELETED,
+        Events.NOTE_DELETED,
       ].sort(),
     );
 

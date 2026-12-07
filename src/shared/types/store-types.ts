@@ -48,6 +48,19 @@ export type ChatMessage = {
   createdAt: string;
 };
 
+/**
+ * One conversation in the chat archive, as `routes/chat.tsx` holds it and as
+ * the `akira:chat:history:v1` setting stores it. Mirrored into the
+ * `conversations` / `chat_messages` tables by `conversationsService`.
+ */
+export interface ChatConversation {
+  id: string;
+  title: string;
+  messages: ChatMessage[];
+  createdAt: string;
+  updatedAt: string;
+}
+
 export type HabitStreak = {
   id: string;
   label: string;
@@ -71,6 +84,8 @@ export type WorkSession = {
   endedAt: string;
   duration: number;
   notes?: string;
+  /** Set when the project was deleted; starts the history retention window. */
+  projectDeletedAt?: string;
 };
 
 export type VaultFolder = {
@@ -126,6 +141,12 @@ export type AkiraState = {
   chat: ChatMessage[];
   streaks: HabitStreak[];
   profile: Profile;
+  /**
+   * Whether `profile` was saved by the user, rather than being the display
+   * fallback `getInitialState` and `seed()` supply when nothing is stored.
+   * Only a saved profile is identity; absent means not saved.
+   */
+  profileSaved?: boolean;
   lastProjectId: string | null;
   memories: MemoryEvent[];
   sessions: WorkSession[];

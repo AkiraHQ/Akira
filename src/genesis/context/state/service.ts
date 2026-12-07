@@ -4,7 +4,7 @@ import { stateEvents } from "./events";
 import { addEvidence, applyUserCorrection } from "./rules";
 import type { PresenceContext } from "../../../akira-os/presence/types";
 import { getWorkspaceProvider } from "../../../contracts/workspace-provider";
-import { globalEventBus } from "../../../instrumentation/event-bus";
+import { subscribeToPresence } from "../../../contracts/presence-channel";
 import type { AkiraEvent } from "../../../instrumentation/event-types";
 import { Events } from "../../../contracts/events";
 import { eventService } from "../../events/event-service";
@@ -29,15 +29,9 @@ class CompanionStateService {
     // presence context has already arrived, and presenceService.initialize()
     // publishes one before __root.tsx calls bootstrap(). The platform bus has no
     // topic channel, so the filter lives here.
-    const subscriber = {
-      id: "companion-state-presence",
-      onEvent: (event: AkiraEvent) => {
-        if (event.type !== Events.PRESENCE_UPDATED) return;
-        this.latestPresenceContext = (event.payload as { context: PresenceContext }).context;
-      },
-    };
-    globalEventBus.subscribe(subscriber);
-    this.presenceUnsubscribe = () => globalEventBus.unsubscribe(subscriber);
+    this.presenceUnsubscribe = subscribeToPresence("companion-state-presence", (context) => {
+      this.latestPresenceContext = context;
+    });
   }
 
   /**
@@ -67,9 +61,17 @@ class CompanionStateService {
     // Publish initialization event
     stateEvents.publish("state_initialized", state);
 
-    // Record system update
+    // Record system update.
+    //
+    // `companion_bootstrapped`, not `note_created`. Durability is decided by
+    // event type, so publishing this as a note gave an internal handoff the
+    // Core tier that exists to protect what the user actually wrote -- and made
+    // it indistinguishable from a note downstream, where it promoted to a
+    // Memory, was classified "Reflection Worthy" and reached stories. It is
+    // still published to every subscriber; it is no longer written down or
+    // reasoned about. See `DURABILITY_BY_EVENT_TYPE`.
     eventService.record(
-      "note_created",
+      "companion_bootstrapped",
       "Companion State Bootstrapped",
       `Handoff complete. Sole ownership transitioned to Companion State. Intent: ${state.currentFocus}`,
       state.activeProject?.id,
@@ -254,32 +256,56 @@ class CompanionStateService {
       this.storeUnsubscribe();
     }
 
+    // Driven by transitions in the workspace, in both directions. Reacting only
+    // when the store *establishes* a fact left every fact permanent: ending a
+    // session kept "Building", and deleting the last project (lastProjectId ->
+    // null) kept it as the Active Project -- both rendered to the model as
+    // present tense. Comparing against the previous store values rather than
+    // against this state also stops an unrelated store change re-asserting a
+    // fact over a user's `correctState`.
+    const initial = getWorkspaceProvider().getState();
+    const projectOf = (s: typeof initial) => s.projects.find((p) => p.id === s.lastProjectId);
+    let seenProject = projectOf(initial);
+    let seenSession = !!initial.activeSession;
+
     this.storeUnsubscribe = getWorkspaceProvider().subscribe(() => {
       if (!this.currentState) return;
       const store = getWorkspaceProvider().getState();
 
-      // Check if project changed
-      const lastProjId = store.lastProjectId;
-      const currentProjId = this.currentState.activeProject?.id;
-
-      if (lastProjId && lastProjId !== currentProjId) {
-        const proj = store.projects.find((p) => p.id === lastProjId);
+      const proj = projectOf(store);
+      if (proj?.id !== seenProject?.id) {
+        seenProject = proj;
         if (proj) {
           this.recordWorkspaceEvidence(
             "activeProject",
             { id: proj.id, name: proj.name },
             `Detected workspace project switch to "${proj.name}"`,
           );
+        } else if (this.currentState.activeProject) {
+          this.recordWorkspaceEvidence(
+            "activeProject",
+            null,
+            "Workspace no longer has an active project",
+          );
         }
       }
 
-      // Check if active focus changed
-      if (store.activeSession) {
-        if (this.currentState.currentFocus !== "Building") {
+      const hasSession = !!store.activeSession;
+      if (hasSession !== seenSession) {
+        seenSession = hasSession;
+        if (store.activeSession) {
           this.recordWorkspaceEvidence(
             "currentFocus",
             "Building",
             `Detected active project focus session started for task: "${store.activeSession.task || "Unspecified"}"`,
+          );
+        } else if (this.currentState.currentFocus === "Building") {
+          // "Unknown", the focus a snapshot without a session starts from:
+          // the session was the evidence, and nothing replaces it.
+          this.recordWorkspaceEvidence(
+            "currentFocus",
+            "Unknown",
+            "Focus session ended; no current focus evidence",
           );
         }
       }

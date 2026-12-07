@@ -30,7 +30,9 @@ import { toast } from "sonner";
 import { Shell, PageHeader } from "@/app/shell/Shell";
 import { GhostButton } from "@/app/ui/primitives";
 import { useAkira, akira, type ChatMessage } from "@/akira-os";
+import type { ChatConversation } from "@/shared/types/store-types";
 import { eventService } from "@/genesis";
+import { describeProviderFailure } from "@/genesis/context/ai/provider-error";
 import { candidateService } from "@/genesis";
 import { memoryService } from "@/genesis";
 import { companionStateService } from "@/genesis";
@@ -81,13 +83,7 @@ interface EmergentTrait {
 
 const CHAT_HISTORY_STORAGE_KEY = "akira:chat:history:v1";
 
-export interface ChatConversation {
-  id: string;
-  title: string;
-  messages: ChatMessage[];
-  createdAt: string;
-  updatedAt: string;
-}
+export type { ChatConversation };
 
 const uid = () =>
   typeof crypto !== "undefined" && "randomUUID" in crypto
@@ -121,7 +117,7 @@ async function migrateLegacyChatHistory() {
   const MIGRATIONS_KEY = "akira:migrations";
   const MAIN_STATE_STORAGE_KEY = "akira:state:v1";
 
-  const { settingsService } = await import("@/akira-os");
+  const { settingsService, conversationsService } = await import("@/akira-os");
 
   // Check if migration is already complete
   try {
@@ -195,7 +191,7 @@ async function migrateLegacyChatHistory() {
 
           if (!isDuplicate) {
             const updatedHistory = [migratedConv, ...existingHistory];
-            await settingsService.set(CHAT_HISTORY_STORAGE_KEY, JSON.stringify(updatedHistory));
+            await conversationsService.save(updatedHistory);
           }
         }
       }
@@ -281,8 +277,8 @@ function CompanionWorkspacePage() {
     setConversations((prev) => {
       const updated = typeof updater === "function" ? updater(prev) : updater;
       if (persist) {
-        import("@/akira-os").then(({ settingsService }) => {
-          settingsService.set(CHAT_HISTORY_STORAGE_KEY, JSON.stringify(updated));
+        import("@/akira-os").then(({ conversationsService }) => {
+          conversationsService.save(updated);
         });
       }
       return updated;
@@ -677,13 +673,26 @@ function CompanionWorkspacePage() {
       }
     }
 
-    // Record interaction event in Brain Pipeline (which could trigger Candidates)
-    eventService.record(
-      "note_created",
-      "Workspace Interaction",
-      `User query submitted to AKIRA: "${userText}"`,
-      currentProjectId,
-    );
+    // Tell GENESIS the user said something. What it does with that is its
+    // decision, not this route's.
+    //
+    // This used to publish `note_created` with the turn wrapped in
+    // `User query submitted to AKIRA: "..."`. Durability is decided by event
+    // type, so borrowing a note's type gave every chat turn a note's
+    // durability: measured, 200 turns took 98.5% of the Core class and at the
+    // cap evicted the founding project and the founding note from disk. It also
+    // made each turn a memory that scanned every other memory for
+    // relationships, found none, and then competed for the prompt against the
+    // work it was asking about.
+    //
+    // `chat_message` is Transient. The conversation is already persisted by
+    // `settingsService.updateChat` above; GENESIS keeps only what
+    // `chatDeclarationPromoter` finds worth promoting. The turn is still fully
+    // available to cognition -- recall reads it live through `getChat()`.
+    //
+    // `description` is the user's words verbatim, so the parser and anything
+    // downstream of it read what was typed rather than a label built around it.
+    eventService.record("chat_message", "Chat Message", userText, currentProjectId);
 
     setIsLoading(true);
     setCompanionState("preparing");
@@ -767,6 +776,7 @@ function CompanionWorkspacePage() {
             "You are AKIRA, a helpful and premium AI companion for personal growth. Respond with the approved presence guidelines: truth before comfort, compassion, accountability, humility, and earned familiarity. Speak directly and thoughtfully. Use formatting like lists, headers, quotes, and code blocks only when they genuinely aid understanding, and keep responses concise and grounded.",
           signal: controller.signal,
           history: currentHistory,
+          conversationId: convId,
         },
       );
     } catch (err: unknown) {
@@ -774,23 +784,21 @@ function CompanionWorkspacePage() {
       if (error.name === "AbortError" || error.message?.includes("abort")) {
         // Already handled in handleCancel
       } else {
+        // The whole error, to the console, where a developer looks for it.
         console.error("AI engine stream query failed:", err);
-        let errorMessage = `I encountered an issue connecting to my cognitive core: ${error.message || String(error)}. Please verify your network or retry.`;
 
         const activeProvider = providerState.activeProvider;
         const apiKey =
           activeProvider === "OpenRouter" ? providerState.openRouterKey : providerState.geminiKey;
-        if (!apiKey) {
-          errorMessage = `I'm running in Local Companion Mode. To connect me to live cognitive services via ${activeProvider}, please configure an API key in settings.`;
-        } else if (error.message?.includes("API key") || error.message?.includes("key")) {
-          errorMessage = `My ${activeProvider} API key appears to be invalid. Please verify the API key configured in settings.`;
-        } else if (
-          error.message?.includes("timeout") ||
-          error.message?.includes("Failed to fetch")
-        ) {
-          errorMessage =
-            "The connection timed out while awaiting a response. Let's try again in a moment when your network stabilizes.";
-        }
+        // What the failure means is decided in `provider-error`, not here. A
+        // rate limit used to match none of these branches and fall through to a
+        // default that pasted the provider's own text into the conversation and
+        // blamed the user's network.
+        const errorMessage = describeProviderFailure(
+          error,
+          activeProvider,
+          Boolean(apiKey),
+        ).message;
 
         akira.updateChatMessage(aiMessage.id, `⚠️ **System Note:** ${errorMessage}`);
 

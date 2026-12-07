@@ -41,6 +41,21 @@ export const rules: CandidateRule[] = [
     },
   },
   {
+    name: "Entity Deleted",
+    evaluate(event) {
+      if (event.eventType === "project_deleted" || event.eventType === "note_deleted") {
+        return {
+          shouldGenerate: true,
+          reason: "Milestone",
+          explanation:
+            "The user deleted something. Recorded so cognition can stop describing it as " +
+            "current work without any of its history being removed.",
+        };
+      }
+      return { shouldGenerate: false };
+    },
+  },
+  {
     name: "Project Continued",
     evaluate(event) {
       if (event.eventType === "project_continued") {
@@ -74,6 +89,33 @@ export const rules: CandidateRule[] = [
           shouldGenerate: true,
           reason: "Goal Progress",
           explanation: `Task finished: "${event.metadata?.title || event.title}".`,
+        };
+      }
+      return { shouldGenerate: false };
+    },
+  },
+  {
+    /**
+     * A declaration the user made in conversation, already confirmed.
+     *
+     * The gate is upstream, in `chatDeclarationPromoter`: a raw `chat_message`
+     * matches no rule in this file and therefore becomes no memory, and only a
+     * turn that `parseDeclaration` recognised is re-recorded as
+     * `declaration_captured`. So this rule does not decide whether the turn
+     * mattered -- it records that something already decided it did.
+     *
+     * `reason` is "Reflection Worthy" rather than a new `CandidateReason`.
+     * A declaration is a reflection about oneself, so the reflections arc is
+     * where it belongs, and the structured thing that distinguishes it from a
+     * written note is `eventType`, which the candidate carries unchanged.
+     */
+    name: "Declaration Captured",
+    evaluate(event) {
+      if (event.eventType === "declaration_captured") {
+        return {
+          shouldGenerate: true,
+          reason: "Reflection Worthy",
+          explanation: `Declaration made in conversation: "${event.description}".`,
         };
       }
       return { shouldGenerate: false };

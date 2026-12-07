@@ -6,6 +6,7 @@ if (typeof window !== "undefined") {
 import fs from "fs";
 import path from "path";
 import { getDatabaseConnection } from "./connection";
+import { conversationRepository, sessionRepository } from "./repositories";
 
 /**
  * Bootstraps the SQLite database.
@@ -91,6 +92,40 @@ export const initializeDatabase = (): void => {
   // is a random UUID, making the order of tied events arbitrary. `seq` restores
   // the order events were actually recorded in, and (timestamp, seq) becomes the
   // total order the Timeline sorts and paginates by.
+  // Task list order, added after the fact.
+  //
+  // The task list is drag-reorderable (`routes/tasks.tsx`) and has no sort
+  // control, so manual order is the only ordering the user has. It used to live
+  // only in the store's array: `reorderTasks` rearranged memory, nothing was
+  // written, and `getAll()` read `ORDER BY created_at ASC` -- so the reorder was
+  // visible until reload and then gone.
+  const taskColumns = db.prepare(`PRAGMA table_info(tasks)`).all() as {
+    name: string;
+  }[];
+
+  if (!taskColumns.some((column) => column.name === "position")) {
+    db.transaction(() => {
+      db.exec(`ALTER TABLE tasks ADD COLUMN position INTEGER`);
+
+      // Backfill from rowid for the same reason the timeline backfill does:
+      // it is monotonic and it is the only surviving record of insertion order,
+      // so existing rows keep a stable relative order instead of collapsing to
+      // NULL and sorting arbitrarily.
+      db.exec(`UPDATE tasks SET position = rowid WHERE position IS NULL`);
+    })();
+  }
+
+  // Outside the guard, and deliberately not in `schema.sql`.
+  //
+  // The bootstrap runs `schema.sql` whenever `schema_version` is missing, and
+  // its `CREATE TABLE IF NOT EXISTS tasks` silently skips a table that already
+  // exists without the column -- so an index declared there referenced a column
+  // that was not there yet and aborted the whole bootstrap with
+  // `no such column: position`. Here the column is guaranteed by the block
+  // above, on both the fresh and the migrated path, and `IF NOT EXISTS` makes
+  // it idempotent.
+  db.exec(`CREATE INDEX IF NOT EXISTS idx_tasks_position ON tasks (position)`);
+
   const timelineColumns = db.prepare(`PRAGMA table_info(timeline_events)`).all() as {
     name: string;
   }[];
@@ -430,4 +465,256 @@ export const initializeDatabase = (): void => {
     })();
     console.log("SQLite Database migration completed: File Vault tables created.");
   }
+
+  // Dynamic Migration: sessions outlive their project. The original table
+  // cascaded a project delete onto its sessions, while the store kept them --
+  // so session history was visible until the next restart and then gone.
+  // SQLite cannot alter a foreign key, so the table is rebuilt: `project_id`
+  // becomes nullable with ON DELETE SET NULL, and `project_deleted_at` carries
+  // the retention metadata. Last in this function so every trigger that
+  // targets `sessions` already exists; they are dropped with the table and
+  // replayed verbatim from sqlite_master.
+  const sessionColumns = db.prepare(`PRAGMA table_info(sessions)`).all() as { name: string }[];
+  if (!sessionColumns.some((column) => column.name === "project_deleted_at")) {
+    const dependents = db
+      .prepare(
+        `SELECT sql FROM sqlite_master
+         WHERE tbl_name = 'sessions' AND type IN ('index', 'trigger') AND sql IS NOT NULL`,
+      )
+      .all() as { sql: string }[];
+
+    // Must be set outside a transaction; the rebuild would otherwise fire the
+    // old CASCADE/SET NULL actions against the rows being copied.
+    db.pragma("foreign_keys = OFF");
+    // `trg_projects_delete` -- a trigger on *projects* -- names `sessions`.
+    // Between the DROP and the RENAME that table does not exist, and a modern
+    // RENAME re-validates every trigger in the schema, so it fails with "no
+    // such table: main.sessions" on every real database. Legacy mode renames
+    // without that check; the trigger resolves by name again once it is done.
+    db.pragma("legacy_alter_table = ON");
+    try {
+      db.transaction(() => {
+        db.exec(`
+          CREATE TABLE sessions_new (
+            id TEXT PRIMARY KEY,
+            project_id TEXT,
+            task TEXT NOT NULL,
+            started_at TEXT NOT NULL,
+            ended_at TEXT NOT NULL,
+            duration INTEGER NOT NULL,
+            notes TEXT,
+            created_at TEXT NOT NULL,
+            updated_at TEXT NOT NULL,
+            project_deleted_at TEXT,
+            CHECK (duration >= 0),
+            FOREIGN KEY (project_id) REFERENCES projects(id) ON DELETE SET NULL
+          );
+          INSERT INTO sessions_new
+            (id, project_id, task, started_at, ended_at, duration, notes, created_at, updated_at)
+            SELECT id, project_id, task, started_at, ended_at, duration, notes, created_at, updated_at
+            FROM sessions;
+          DROP TABLE sessions;
+          ALTER TABLE sessions_new RENAME TO sessions;
+        `);
+        for (const { sql } of dependents) db.exec(sql);
+
+        const violations = db.pragma("foreign_key_check(sessions)") as unknown[];
+        if (violations.length > 0) {
+          throw new Error(`sessions rebuild left ${violations.length} foreign key violations`);
+        }
+      })();
+    } finally {
+      db.pragma("legacy_alter_table = OFF");
+      db.pragma("foreign_keys = ON");
+    }
+    console.log("SQLite Database migration completed: sessions survive project deletion.");
+  }
+
+  // Retention sweep, last of all.
+  //
+  // It has to follow the sessions rebuild directly above it, because before
+  // that rebuild the table has no `project_deleted_at` for the sweep to test.
+  // Keeping both in this function is what makes that ordering local and
+  // visible, instead of a coupling between two files that nothing enforces.
+  //
+  // Here rather than in `getInitialState` because this runs once per process,
+  // at server boot (`server.ts`), whereas `getInitialState` is an RPC handler
+  // that answers every hydration -- a delete sweep does not belong on a read
+  // path, and running it per request buys nothing: retention is measured in
+  // days, so a boundary crossed mid-process is collected at the next start.
+  sessionRepository.purgeExpired();
+
+  // Conversations as first-class rows. Defined here alone rather than also in
+  // schema.sql: this block is idempotent and runs on fresh and existing
+  // databases alike, so there is one definition to keep correct. It must
+  // follow the search migration above, which creates `fts_workspace`.
+  //
+  // `position` is the message's place in the conversation. Timestamps alone
+  // cannot order it: a conversation restored into the store is re-added
+  // within one millisecond, so ties are ordinary.
+  db.exec(`
+    CREATE TABLE IF NOT EXISTS conversations (
+      id TEXT PRIMARY KEY,
+      title TEXT NOT NULL,
+      created_at TEXT NOT NULL,
+      updated_at TEXT NOT NULL
+    );
+
+    CREATE TABLE IF NOT EXISTS chat_messages (
+      id TEXT PRIMARY KEY,
+      conversation_id TEXT NOT NULL,
+      role TEXT NOT NULL,
+      text TEXT NOT NULL,
+      created_at TEXT NOT NULL,
+      position INTEGER NOT NULL,
+      CHECK (role IN ('user', 'akira')),
+      FOREIGN KEY (conversation_id) REFERENCES conversations(id) ON DELETE CASCADE
+    );
+
+    CREATE INDEX IF NOT EXISTS idx_chat_messages_conversation_created
+      ON chat_messages (conversation_id, created_at);
+
+    CREATE TRIGGER IF NOT EXISTS trg_chat_messages_insert AFTER INSERT ON chat_messages BEGIN
+      INSERT INTO fts_workspace(entity_id, entity_type, title, content, updated_at)
+      VALUES (new.id, 'message', new.role, new.text, new.created_at);
+    END;
+
+    CREATE TRIGGER IF NOT EXISTS trg_chat_messages_update AFTER UPDATE ON chat_messages BEGIN
+      UPDATE fts_workspace
+      SET title = new.role, content = new.text, updated_at = new.created_at
+      WHERE entity_id = new.id AND entity_type = 'message';
+    END;
+
+    CREATE TRIGGER IF NOT EXISTS trg_chat_messages_delete AFTER DELETE ON chat_messages BEGIN
+      DELETE FROM fts_workspace WHERE entity_id = old.id AND entity_type = 'message';
+    END;
+  `);
+
+  // Backfill the search index. The search migration created `fts_workspace`
+  // and its triggers but indexed nothing that already existed, so every row
+  // older than that migration was unsearchable -- measured on a real database
+  // at 2 of 16 rows indexed. Each insert mirrors its entity's insert trigger,
+  // and skips rows already indexed, so this is a no-op once caught up.
+  db.exec(`
+    INSERT INTO fts_workspace(entity_id, entity_type, title, content, updated_at)
+      SELECT id, 'project', name, tag || ' ' || COALESCE(description, ''), updated_at FROM projects
+      WHERE id NOT IN (SELECT entity_id FROM fts_workspace WHERE entity_type = 'project');
+    INSERT INTO fts_workspace(entity_id, entity_type, title, content, updated_at)
+      SELECT id, 'task', title, COALESCE(description, ''), updated_at FROM tasks
+      WHERE id NOT IN (SELECT entity_id FROM fts_workspace WHERE entity_type = 'task');
+    INSERT INTO fts_workspace(entity_id, entity_type, title, content, updated_at)
+      SELECT id, 'note', title,
+        content || ' ' || replace(replace(replace(replace(COALESCE(tags, ''), '[', ''), ']', ''), '"', ''), ',', ' '),
+        updated_at FROM notes
+      WHERE id NOT IN (SELECT entity_id FROM fts_workspace WHERE entity_type = 'note');
+    INSERT INTO fts_workspace(entity_id, entity_type, title, content, updated_at)
+      SELECT id, 'session', task, COALESCE(notes, ''), updated_at FROM sessions
+      WHERE id NOT IN (SELECT entity_id FROM fts_workspace WHERE entity_type = 'session');
+    INSERT INTO fts_workspace(entity_id, entity_type, title, content, updated_at)
+      SELECT id, 'timeline', event_type,
+        COALESCE(json_extract(payload, '$.title'), json_extract(payload, '$.task'), json_extract(payload, '$.name'), ''),
+        timestamp FROM timeline_events
+      WHERE id NOT IN (SELECT entity_id FROM fts_workspace WHERE entity_type = 'timeline');
+  `);
+
+  // --- Migration 003: VAJRA Operational State ---
+  let versionRow = db
+    .prepare("SELECT MAX(version) as current_version FROM schema_version")
+    .get() as { current_version: number } | undefined;
+
+  let currentVersion = versionRow?.current_version ?? 0;
+
+  if (currentVersion < 3) {
+    const migrationPath = path.join(
+      process.cwd(),
+      "src",
+      "persistence",
+      "migrations",
+      "003_vajra_operational_state.sql",
+    );
+
+    if (!fs.existsSync(migrationPath)) {
+      throw new Error(`Critical: VAJRA migration file missing at ${migrationPath}`);
+    }
+
+    const ddlContent = fs.readFileSync(migrationPath, "utf8");
+
+    db.transaction(() => {
+      // 1. Execute DDL for all 7 tables and 19 indexes
+      db.exec(ddlContent);
+
+      // 2. Seed initial singleton operational state row
+      db.prepare(
+        `
+        INSERT OR IGNORE INTO vajra_operational_state (
+          id, current_focus, operational_mode, human_presence, system_health_status, version, updated_at
+        ) VALUES ('singleton', 'Awaiting human directive', 'REQUEST_DRIVEN', 'FOCUSED_ACTIVE', 'NOMINAL', 1, ?)
+      `,
+      ).run(new Date().toISOString());
+
+      // 3. Increment schema_version to 3
+      db.prepare(
+        `
+        INSERT INTO schema_version (version, applied_at)
+        VALUES (3, ?)
+      `,
+      ).run(new Date().toISOString());
+    })();
+
+    console.log("SQLite Database migration completed: schema version 3 (VAJRA Operational State).");
+  }
+
+  // --- Migration 004: VAJRA Evidence Hash & Recovery Safety ---
+  versionRow = db.prepare("SELECT MAX(version) as current_version FROM schema_version").get() as
+    { current_version: number } | undefined;
+  currentVersion = versionRow?.current_version ?? 0;
+
+  if (currentVersion < 4) {
+    const migrationPath = path.join(
+      process.cwd(),
+      "src",
+      "persistence",
+      "migrations",
+      "004_vajra_evidence_and_recovery_safety.sql",
+    );
+
+    if (fs.existsSync(migrationPath)) {
+      const ddlContent = fs.readFileSync(migrationPath, "utf8");
+      db.transaction(() => {
+        // Idempotent column check in case table already has columns
+        const stepColumns = db.prepare("PRAGMA table_info(vajra_mission_steps)").all() as {
+          name: string;
+        }[];
+        const hasEvidenceHash = stepColumns.some((c) => c.name === "evidence_hash");
+        const hasRecoveryClassification = stepColumns.some(
+          (c) => c.name === "recovery_classification",
+        );
+
+        if (!hasEvidenceHash) {
+          db.exec("ALTER TABLE vajra_mission_steps ADD COLUMN evidence_hash TEXT;");
+        }
+        if (!hasRecoveryClassification) {
+          db.exec("ALTER TABLE vajra_mission_steps ADD COLUMN recovery_classification TEXT;");
+        }
+        db.exec(
+          "CREATE INDEX IF NOT EXISTS idx_vajra_steps_recovery_classification ON vajra_mission_steps (recovery_classification);",
+        );
+
+        db.prepare(
+          `
+          INSERT INTO schema_version (version, applied_at)
+          VALUES (4, ?)
+        `,
+        ).run(new Date().toISOString());
+      })();
+      console.log(
+        "SQLite Database migration completed: schema version 4 (VAJRA Evidence Hash & Recovery Safety).",
+      );
+    }
+  }
+
+  // Mirror the chat archive into the tables. On the first start after this
+  // migration that imports the existing archive; on every later start it is
+  // a no-op unless the two have drifted, which it repairs.
+  conversationRepository.syncFromArchive();
 };
